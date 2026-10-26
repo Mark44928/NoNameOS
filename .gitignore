@@ -1,0 +1,27 @@
+# Compiled binary
+nonameos
+nonameos-debug
+*.o
+*.out
+
+# Editor/IDE/Script
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+.clang-format
+.clang-tidy
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+compile_commands.json
+.cache/
+core
+valgrind*
+
+# Tool configs (should not be committed)
+.mimocode/
