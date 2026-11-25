@@ -1006,3 +1006,7 @@ This project is licensed under the GNU General Public License v3. See the [LICEN
 <p align="center">
   <sub><i>NoNameOS — because who needs a real OS when you can have 54 games and a terminal that judges your typing speed?</i></sub>
 </p>
+
+---
+
+**More projects:** [Mark44928's hub](https://mark44928.github.io/Mark44928/) — a family of dependency-free tools for Termux, Linux, and the terminal.
