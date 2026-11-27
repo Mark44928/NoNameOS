@@ -6744,6 +6744,10 @@ static int run_selftest() {
 
     int main(int argc, char** argv) {
     if (argc > 1 && string(argv[1]) == "--selftest") return run_selftest();
+    if (argc > 1 && (string(argv[1]) == "--version" || string(argv[1]) == "-v")) {
+        cout << "NoNameOS " << VERSION << "\n";
+        return 0;
+    }
     signal(SIGINT, sigint_handler);
     // Handle SIGTSTP/SIGCONT so Ctrl+Z suspends cleanly (terminal restored) instead of
     // leaving the shell in raw mode, and SIGCONT re-applies raw mode on resume.
