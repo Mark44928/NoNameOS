@@ -18,8 +18,6 @@
 <p align="center"><sub><i>An earlier build (v0.3.1), shown for comparison.</i></sub></p>
 </div>
 
-
-
 <h1 align="center">NoNameOS</h1>
 
 <p align="center">
@@ -341,8 +339,6 @@ git clone https://github.com/Mark44928/NoNameOS.git && cd NoNameOS && ./install.
 
 ---
 
-
-
 ## Keyboard Shortcuts
 
 ### Shell
@@ -435,7 +431,7 @@ g++ -O2 NoNameOS.cpp -o nonameos -lpthread
 </details>
 
 <details>
-<summary><b>⚙️ System (25 commands)</b></summary>
+<summary><b>⚙ System (25 commands)</b></summary>
 
 | Command | Usage | Description |
 |---------|-------|-------------|
@@ -468,7 +464,7 @@ g++ -O2 NoNameOS.cpp -o nonameos -lpthread
 </details>
 
 <details>
-<summary><b>🛠️ Tools (26 commands)</b></summary>
+<summary><b>🛠 Tools (26 commands)</b></summary>
 
 | Command | Usage | Description |
 |---------|-------|-------------|
@@ -637,7 +633,6 @@ $ ./nonameos
   Type help for available commands
   ↑↓ history  ←→ cursor  Backspace delete
 
-
 root@nonameos:/
 ❯ cowsay
 
@@ -650,7 +645,6 @@ root@nonameos:/
                   ||----w |
                   ||     ||
 
-
 root@nonameos:/
 ❯ lolcat
 NoNameOS
@@ -660,14 +654,12 @@ root@nonameos:/
 
   (╯°□°)╯︵ ┻━┻
 
-
 root@nonameos:/
 ❯ banner
 
 ╔===========╗
 ║ NoNameOS  ║
 ╚===========╝
-
 
 root@nonameos:/
 ❯
@@ -958,8 +950,7 @@ Contributions are welcome! Here's how:
 
 ---
 
-
-## 🛠️ More from Mark44928
+## 🛠 More from Mark44928
 
 Tiny, dependency-free tools from the same family:
 
@@ -995,7 +986,7 @@ This project is licensed under the GNU General Public License v3. See the [LICEN
 
 <p align="center">
   <b>Found a bug? Open an issue. Made something cool? Submit a PR. Just here for the games? We don't blame you.</b><br/><br/>
-  <img src="https://img.shields.io/badge/Made_with-❤️-red?style=for-the-badge" alt="Made with love"/>
+  <img src="https://img.shields.io/badge/Made_with-❤-red?style=for-the-badge" alt="Made with love"/>
   <img src="https://img.shields.io/badge/Powered_by-C%2B%2B-blue?style=for-the-badge" alt="C++"/>
   <img src="https://img.shields.io/badge/Termux-Ready-green?style=for-the-badge" alt="Termux"/>
   <img src="https://img.shields.io/badge/Zero-Dependencies-brightgreen?style=for-the-badge" alt="Zero Dependencies"/>
