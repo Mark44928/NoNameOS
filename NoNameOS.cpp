@@ -1110,7 +1110,8 @@ string readline_global(const vector<string>& history) {
         else if (k == KEY_SPACE || (k >= 32 && k < 256)) { // Printable (or raw UTF-8 byte)
             line.insert(line.begin() + (int)cursor, static_cast<char>(k == KEY_SPACE ? ' ' : k));
             cursor++;
-            redraw_from();
+            if (cursor == line.size()) { cout << line.back() << flush; }
+            else { redraw_from(); }
         }
     }
 }
