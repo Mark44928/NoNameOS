@@ -85,7 +85,7 @@ assert_has "piped digest matches file" "echo /p3 hi there && sha256sum /p3 && ca
 assert_has "glob"              "ls /e*"                      "geometry"
 assert_has "calc multiplication" "calc 2+3*4"                "= 14"
 assert_has "calc unary power"    "calc -2^2"                  "= -4"
-assert_has "vfs mkdir"         "mkdir /smoke && ls /"        "smoke"
+assert_has "vfs mkdir"         "mkdir /smoke && stat -c %F /smoke"   "directory"
 assert_has "help lists new"    "help"                       "towers"
 
 # --- games that existed before must still dispatch ---
