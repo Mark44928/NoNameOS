@@ -430,6 +430,7 @@ constexpr int MINESWEEPER_H = 10;
 constexpr int MINESWEEPER_MINES = 12;
 constexpr int TTT_BOARD_CELLS = 9;
 constexpr int HANGMAN_ATTEMPTS = 6;
+constexpr int WORDLE_ATTEMPTS = 6;
 constexpr int RPS_WIN_TARGET = 4;
 constexpr int SLEEP_MAX_SEC = 30;
 constexpr int YES_COUNT = 100;
@@ -3914,7 +3915,7 @@ void cmd_worldclock() {
 void cmd_wordle() {
     vector<string> words = {"apple","beach","cloud","dance","eagle","flame","globe","house","input","joint","knife","lemon","magic","night","ocean","piano","quiet","river","stone","train","unity","vivid","watch","young","zebra","brave","candy","dream","epoch","frost"};
     string target = words[rng_int(0, (int)words.size()-1)];
-    int attempts = 6;
+    int attempts = WORDLE_ATTEMPTS;
 
     for (int a = 0; a < attempts; a++) {
         cout << "\033[2J\033[1;1H";
