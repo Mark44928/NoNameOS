@@ -240,7 +240,7 @@ them now run:
 - `save` / `load` / `persist on|off` for manual control
 
 ### 4 new games
-- `chess` — full-rules chess vs greedy-2-ply AI: castling, promotion, check/checkmate detection
+- `chess` — chess vs greedy-2-ply AI: castling, promotion, check/checkmate/stalemate detection
 - `clicker` — idle coin clicker with 5 upgrades; progress persists (offline earnings up to 8h)
 - `pet` — tamagotchi that decays in real time between sessions (`pet feed/play/sleep/clean/name`)
 - `fishing` — cast, wait for the bite, react fast; rarity table + catch log (`fishing stats`)

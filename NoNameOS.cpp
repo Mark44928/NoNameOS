@@ -629,7 +629,7 @@ string help_text(const string& cmd) {
         {"fire","fire effect"},{"stream","matrix stream"},
         {"type","typewriter text"},
         // v3.0.0
-        {"chess","full-rules chess vs AI"},{"clicker","idle coin clicker (saves)"},
+        {"chess","chess vs AI: castling, auto-queen, checkmate"},{"clicker","idle coin clicker (saves)"},
         {"pet","tamagotchi pet (persists)"},{"fishing","cast, wait, reel it in"},
         {"run","execute a .nnsh script"},{"set","define a script variable"},
         {"save","save session now"},{"load","load saved session"},
@@ -1018,7 +1018,7 @@ string readline_global(const vector<string>& history) {
             continue;
         }
         if (k == '\t') { tab_complete(); continue; }
-        if (k == 18 && !rsearch) {                     // Ctrl+R enters reverse search
+        if (k == 18 && !rsearch && !history.empty()) {     // Ctrl+R enters reverse search
             rsearch = true; rs_q.clear(); rs_backup = line;
             hist_idx = (int)history.size();
             redraw_rsearch();
@@ -2223,22 +2223,25 @@ void cmd_tree(const string& root, const string& current_dir, const map<string,FS
     if (fs.find(dir) == fs.end() && fs.find(dir + "/") != fs.end()) dir += "/";
     function<void(const string&, int)> rec = [&](const string& d, int depth) {
         vector<string> entries;
-        for (const auto& [path, node] : fs) {
+        for (const auto& entry : fs) {
+            const string& path = entry.first;
             if (path == d) continue;
             if (path.rfind(d, 0) == 0) {
                 string rel = path.substr(d.length());
-                bool is_dir_node = node.is_dir;
-                if (!is_dir_node && rel.find('/') == rel.length() - 1) is_dir_node = true;
-                if (rel.find('/') == string::npos || (is_dir_node && rel.find('/') == rel.length() - 1)) {
-                    entries.push_back(rel);
-                }
+                // Every VFS key is slash-terminated; strip it so a direct
+                // child is exactly one path component with no stray slash.
+                while (!rel.empty() && rel.back() == '/') rel.pop_back();
+                if (rel.empty() || rel.find('/') != string::npos) continue;
+                entries.push_back(rel);
             }
         }
         sort(entries.begin(), entries.end());
         for (const string& e : entries) {
             string full = d + e;
-            bool is_d = (fs.find(full) != fs.end() && fs.at(full).is_dir);
-            if (!is_d && fs.find(full + "/") != fs.end()) is_d = true;
+            bool is_d = false;
+            auto node_it = fs.find(full);
+            if (node_it == fs.end()) node_it = fs.find(full + "/");
+            if (node_it != fs.end() && node_it->second.is_dir) is_d = true;
             for (int i = 0; i < depth; i++) cout << "  ";
             cout << e << (is_d ? "/" : "") << "\n";
             if (is_d) {
@@ -5188,7 +5191,10 @@ static optional<string> filter_source(const string& file_arg, map<string,FSNode>
         cout << "error: no input (pipe data or file required).\n";
         return nullopt;
     }
-    return vfs_read(file_arg, fs, cdir);
+    auto data = vfs_read(file_arg, fs, cdir);
+    // vfs_read is silent; the contract promises an error before nullopt.
+    if (!data) cout << "error: file not found.\n";
+    return data;
 }
 
 // ---------- .nnsh script substitution ----------
@@ -5775,6 +5781,7 @@ void play_war() {
         string ln = cooked_readline();
         if (ln == "q" || ln == "Q") return;
         int a = rng_int(2, 14), b = rng_int(2, 14);
+        int stake = 1;
         cout << "  " << clr::bold << clr::cyan << card_name(a) << clr::reset << "  vs  "
              << clr::bold << clr::yellow << card_name(b) << clr::reset << "  ";
         if (a != b)
@@ -5784,6 +5791,7 @@ void play_war() {
             this_thread::sleep_for(chrono::milliseconds(400));
             a = rng_int(2, 14);
             b = rng_int(2, 14);
+            stake = 2;
             cout << "  Face-off: " << clr::cyan << card_name(a) << clr::reset << "  vs  " << clr::yellow << card_name(b) << clr::reset << " — stake is doubled  ";
             if (a != b)
                 cout << uni("→","->") << " " << (a > b ? clr::success + string("You win the war!") : clr::error + string("AI wins the war!")) << clr::reset << "\n";
@@ -5791,8 +5799,8 @@ void play_war() {
                 cout << clr::muted << "Mutual destruction. Nobody scores." << clr::reset << "\n";
             this_thread::sleep_for(chrono::milliseconds(400));
         }
-        if (a > b) you++;
-        else if (b > a) foe++;
+        if (a > b) you += stake;
+        else if (b > a) foe += stake;
         if (you >= 12 || foe >= 12) break;
     }
     cout << "\n  " << clr::bold << "Final: " << clr::green << you << clr::reset << " — " << clr::magenta << foe << clr::reset << "  "
@@ -5974,6 +5982,10 @@ void cmd_bitwise(const string& args) {
     long long b = 0;
     if (sb.empty() || !parse(sb, &b)) { cout << "  " << clr::error << "missing/bad operand b" << clr::reset << "\n\n"; return; }
     long long r = 0;
+    // A 64-bit shift by >=64 or a negative count is undefined behavior.
+    if ((op == "shl" || op == "shr") && (b < 0 || b >= 64)) {
+        cout << "  " << clr::error << "shift count must be 0-63" << clr::reset << "\n\n"; return;
+    }
     if (op == "and") r = a & b;
     else if (op == "or") r = a | b;
     else if (op == "xor") r = a ^ b;
@@ -6073,13 +6085,14 @@ void cmd_ipcalc(const string& args) {
     uint32_t net = addr & mask;
     uint32_t bcast = net | (~mask);
     uint64_t total = 1ULL << (32 - p);
-    uint64_t usable = p >= 2 ? total - 2 : total;
+    // /31 (RFC 3021) and /32 have no network/broadcast pair to subtract.
+    uint64_t usable = p >= 31 ? total : total - 2;
     cout << "  " << clr::header << "IP " << ippart << "/" << p << clr::reset << "\n";
     cout << "  " << clr::gray << "mask      " << clr::reset << ipcalc_dotted(mask) << "\n";
     cout << "  " << clr::gray << "wildcard  " << clr::reset << ipcalc_dotted(~mask) << "\n";
     cout << "  " << clr::gray << "network   " << clr::reset << clr::cyan << ipcalc_dotted(net) << clr::reset << "\n";
     cout << "  " << clr::gray << "broadcast " << clr::reset << clr::yellow << ipcalc_dotted(bcast) << clr::reset << "\n";
-    if (p >= 2)
+    if (p <= 30)
         cout << "  " << clr::gray << "hosts     " << clr::reset << ipcalc_dotted(net + 1) << " ... " << ipcalc_dotted(bcast - 1) << "\n";
     cout << "  " << clr::gray << "usable    " << clr::reset << clr::bold << usable << clr::reset << " / " << total << " total\n\n";
 }
@@ -6968,13 +6981,17 @@ static int run_selftest() {
         string redir_file; bool append_mode = false;
         {
             size_t pos = string::npos;
-            for (size_t i = 0; i + 1 < seg.size(); i++) {
+            for (size_t i = 0; i < seg.size(); i++) {
                 if ((seg[i] == '>' ) && seg.find('>', i+1) != i+1 && pos == string::npos) { pos = i; append_mode = false; }
                 if (seg[i] == '>' && i + 1 < seg.size() && seg[i+1] == '>') { pos = i; append_mode = true; break; }
             }
             if (pos != string::npos) {
                 istringstream is(seg.substr(pos + (append_mode ? 2 : 1)));
                 is >> redir_file;
+                if (redir_file.empty()) {
+                    cout << "\033[31merror:\033[0m missing file after `>'\n";
+                    return false;
+                }
                 seg = seg.substr(0, pos);
                 while (!seg.empty() && seg.back() == ' ') seg.pop_back();
             }
