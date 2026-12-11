@@ -59,6 +59,12 @@
 > Maintained with an `AGENTS.md` review workflow and automated C++ gates.
 ---
 
+<!-- screenshots -->
+
+## Screenshots
+
+![NoNameOS docs (live site)](docs/screenshot-web.png)
+
 ## Why NoNameOS?
 
 | | |
