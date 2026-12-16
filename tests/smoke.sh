@@ -59,7 +59,7 @@ rm -rf "$TMPDIR/smoke-home"
 mkdir -p "$TMPDIR/smoke-home"
 
 # --- basics ---
-assert_has "version banner"    "version"                     "NoNameOS v4.4.0"
+assert_has "version banner"    "version"                     "NoNameOS v4.5.0"
 assert_has "unknown command"   "definitelyNotACmd"           "command not found: definitelyNotACmd"
 
 # --- v4.1.0 commands (must be dispatched, not "command not found") ---
@@ -113,7 +113,12 @@ assert_has "stat missing" "stat /nope"                        "no such file"
 assert_has "which ls"   "which ls"                  "/bin/ls"
 assert_has "which phantom" "which piano"               "piano not found"
 assert_has "boot tip"    "version"                            "tip:"
-assert_has "v4.4.0 banner" "version"                         "NoNameOS v4.4.0"
+assert_has "v4.5.0 banner" "version"                         "NoNameOS v4.5.0"
+assert_has "keys cheat sheet" "keys"                         "Ctrl+R"
+assert_has "settings view"    "settings"                     "Settings"
+assert_has "man keys"         "man keys"                     "KEYS(1)"
+assert_has "man typo suggest" "man settngs"                  "Did you mean settings?"
+assert_has "help keys"        "help keys"                    "keyboard shortcuts"
 
 # --- v4.3.0: motd ---
 assert_has "motd runs"    "motd"                              "MOTD"
@@ -126,12 +131,49 @@ assert_has "hex decimal" "hex 255"  "0xFF"
 assert_has "hex 0x"      "hex 0x10" "0x10"
 assert_has "oct decimal" "oct 8"    "010"
 
+# --- v4.5.0: audit fixes + shell features ---
+assert_has "heredoc feeds stdin" "cat << EOS\nbody line 7\nEOS" "body line 7"
+hd_pipe_out=$(printf 'cat << EOS | grep zebra\nthe zebra crosses\nEOS\nexit\n' | HOME="$TMPDIR/smoke-home" timeout 20 "$BIN" 2>&1 | strip)
+if printf '%s\n' "$hd_pipe_out" | grep -qF "the zebra crosses"; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1)); printf 'smoke FAIL: heredoc through pipe\n'
+fi
+assert_has "2> folds into redirect" "mkdir 2> /m2.txt\ncat /m2.txt" "Usage: mkdir"
+assert_has "mkdir under file refused" "echo /mf.txt x\nmkdir /mf.txt/sub" "not a directory"
+assert_has "expr hex"      "calc2 0xFF"  "= 255"
+assert_has "expr binary"   "calc2 0b101" "= 5"
+assert_has "expr octal"    "calc2 0o10"  "= 8"
+assert_has "expr bad base" "calc2 0xGG"  "invalid expression"
+assert_has "history clear"  "history -c"             "History cleared"
+assert_has "history tail"   "pwd\nversion\nhistory 1" "3  history 1"
+assert_has "bang rerun"     "pwd\n!!\nhistory"       "2  pwd"
+assert_has "bang unknown"   "!42"                    "no such history entry"
+
+# --- deep-audit regression tests (v4.5.0 hardening; needles are output-only,
+#     never present in the echoed input line) ---
+assert_has   "rm -rf dir works"        "mkdir /rd1\necho /rd1/x hi\nrm -rf /rd1"  "Trashed /rd1 recursively."
+assert_lacks "exit stops ; chain"      "exit; uname"                              "C++ POSIX x86_64"
+assert_has   "cp -r into self refused" "mkdir /csi1\ncp -r /csi1 /csi1/sub"       "cannot copy a directory into itself"
+assert_has   "mv dir onto file refused" "echo /mvf1.txt x\nmkdir /mvd1\nmv /mvd1 /mvf1.txt" "mv: /mvf1.txt: not a directory"
+assert_has   "touch traversal blocked" "touch ../evil1"                           "path traversal not allowed"
+assert_has   "calc prefix not sin"     "calc single(2)"                           "invalid expression"
+assert_has   "expr overflow refused"   "calc2 0xFFFFFFFFFFFFFFFFFF"               "invalid expression"
+
 
 selftest_out=$(HOME="$TMPDIR/smoke-home" timeout 20 "$BIN" --selftest 2>&1)
-if printf '%s\n' "$selftest_out" | grep -qF "selftest: 11 passed, 0 failed"; then
+if printf '%s\n' "$selftest_out" | grep -qF "selftest: 18 passed, 0 failed"; then
   PASS=$((PASS + 1))
 else
   FAIL=$((FAIL + 1)); printf 'smoke FAIL: --selftest output mismatch\n%s\n' "$selftest_out"
+fi
+
+# v4.5.0: `save` must not claim success while persistence is off.
+save_off_out=$(printf 'persist off\nsave\nexit\n' | HOME="$TMPDIR/smoke-home" timeout 20 "$BIN" 2>&1 | strip)
+if printf '%s\n' "$save_off_out" | grep -qF "Persistence is OFF — nothing saved"; then
+  PASS=$((PASS + 1))
+else
+  FAIL=$((FAIL + 1)); printf 'smoke FAIL: save while persist off\n'
 fi
 
 echo

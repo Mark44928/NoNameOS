@@ -11,7 +11,7 @@
 /_/ |_/\____/_/ |_|\__,_/_/ /_/ /_/\___/\____//____/
 </pre>
 <img src="https://github.com/Mark44928/NoNameOS/raw/main/Screenshot_20260808-140453.png" width="700" alt="NoNameOS v2.0.0 running in Termux"/>
-<p align="center"><sub><i>NoNameOS v2.0.0 running in Termux on a MyPhone myT10. Current v4.4.0 adds more games, commands, and full color themes.</i></sub></p>
+<p align="center"><sub><i>NoNameOS v2.0.0 running in Termux on a MyPhone myT10. Current v4.5.0 adds more games, commands, and full color themes.</i></sub></p>
 
 <img src="https://github.com/Mark44928/NoNameOS/raw/main/Screenshot_20260524-150528~2.png" width="500" alt="NoNameOS shell screenshot"/>
 <img src="https://github.com/Mark44928/NoNameOS/raw/main/Screenshot_20261113-0633.png" width="560" alt="NoNameOS v4.2.0 shell — boot log, typed commands and ls output visible"/>
@@ -22,12 +22,12 @@
 <h1 align="center">NoNameOS</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v4.4.0-green?style=for-the-badge" alt="Version"/>
+  <img src="https://img.shields.io/badge/version-v4.5.0-green?style=for-the-badge" alt="Version"/>
   <img src="https://img.shields.io/badge/language-C%2B%2B17-blue?style=for-the-badge" alt="C++17"/>
   <img src="https://img.shields.io/badge/license-GPLv3-purple?style=for-the-badge" alt="License"/>
-  <img src="https://img.shields.io/badge/9318-lines_of_code-orange?style=for-the-badge" alt="Lines"/>
+  <img src="https://img.shields.io/badge/9748-lines_of_code-orange?style=for-the-badge" alt="Lines"/>
   <img src="https://img.shields.io/badge/54-games-red?style=for-the-badge" alt="Games"/>
-  <img src="https://img.shields.io/badge/303-commands-cyan?style=for-the-badge" alt="Commands"/>
+  <img src="https://img.shields.io/badge/305-commands-cyan?style=for-the-badge" alt="Commands"/>
   <img src="https://img.shields.io/badge/dependencies-zero-brightgreen?style=for-the-badge" alt="Zero Dependencies"/>
   <img src="https://img.shields.io/badge/platform-linux-lightgrey?style=for-the-badge" alt="Linux"/>
   <img src="https://img.shields.io/github/languages/code-size/Mark44928/NoNameOS?style=for-the-badge" alt="Code Size"/>
@@ -82,6 +82,7 @@
 - [Why NoNameOS?](#why-nonameos)
 - [Perfect For](#perfect-for)
 - [Features](#features)
+- [What's New in v4.5.0](#whats-new-in-v450)
 - [What's New in v4.4.0](#whats-new-in-v440)
 - [What's New in v4.3.0](#whats-new-in-v430)
 - [What's New in v4.2.0](#whats-new-in-v420)
@@ -121,6 +122,69 @@
 | **Productivity** | Todo list, notes, timers, password gen | `pom`, `countdown`, `worldclock` |
 | **Visual Effects** | Matrix rain, rainbow text, color themes | `matrix`, `lolcat`, `colors`, `disco` |
 | **Fun & Easter Eggs** | 25+ hidden commands | `sudo`, `rickroll`, `konami`, `hack` |
+
+---
+
+## What's New in v4.5.0
+
+### Discoverability: `keys` and `settings`
+- `keys` — a cheat sheet of the interactive prompt's real keybindings
+  (TAB completion, Ctrl+R reverse history search, ↑↓/PgUp/PgDn history,
+  cursor/editing keys, Ctrl+C), drawn from `readline_global`.
+- `settings` — one view of the active theme, prompt template, Unicode mode
+  and persistence state, with the command that changes each. All values were
+  already persisted in `~/.nonameos.vfs` (`T`/`P`/`Y` lines); no format change.
+- `man <typo>` now suggests the closest command (`Did you mean settings?`).
+- `save` no longer claims success while persistence is off.
+- Both commands are wired into `ALL_COMMANDS`, `help`, `help <cmd>`,
+  `man <cmd>`, TAB completion, `--selftest` and the smoke suite.
+
+### Shell power-ups: heredocs, history control, `!!` rerun
+- **Heredocs** — `cat << EOF` now reads body lines from the prompt until a
+  line equal to the delimiter, and feeds them to the command's stdin (like
+  `< file`). Works before a pipe too (`cat << EOF | grep x`). The delimiter
+  may be quoted (`<<"EOF"`/`<<'EOF'`); the body is taken literally (no `$`
+  expansion). One heredoc per line; interactive prompt only (a `.nnsh` line
+  containing `<<` reports that instead of misparsing it).
+- **`history` upgrades** — `history` still lists the session; `history N`
+  shows just the last N entries; `history -c` clears the list.
+- **`!!` and `!N`** — `!!` reruns the previous command, `!N` reruns history
+  entry #N. The expanded command is what gets recorded in history.
+
+### Audit fixes (robustness)
+- **`<<` no longer misread as `<`** — the old parser treated a heredoc as an
+  input redirect with a garbage filename. Heredocs are now collected properly
+  (see above); a stray `<<` with no body reports a clear error.
+- **`2>` folded into `>`** — NoNameOS has a single output stream (errors go
+  to `cout` too), so there is no separate stderr to split off. `cmd 2> file`
+  now behaves like `cmd > file` instead of leaving a stray `2` argument.
+- **`mkdir` refuses to descend through a file** — creating a directory under
+  an existing file path (e.g. `mkdir /f.txt/sub`) now reports
+  `not a directory` instead of silently building nodes beneath a file.
+- **`expr` learns bases and variables** — `bc`/`calc`/`calc2` accept `0x..`
+  (hex), `0b..` (binary) and `0o..` (octal) literals, and `$name` variables
+  resolved from `set` vars (`set x=21` then `calc2 $x*2`). `%` remains
+  remainder/`fmod`, as in POSIX `expr`.
+- **Readline cursor no longer drifts on multibyte input** — cursor moves,
+  backspace and delete now snap to UTF-8 character boundaries (never split a
+  wide char), and redraw positions the terminal by codepoint count, not byte
+  count.
+- **Stale escape sequences can't leak across modes** — `getkey`'s pending
+  escape buffer is reset at each prompt line and cooked read, so a lone ESC
+  or half-typed arrow key left over from a game can't resurface as a phantom
+  keystroke.
+- **Deep-audit pass (same release)** — `exit` now flushes any redirected/pipe
+  output and stops the rest of the line (POSIX); `rm -rf <dir>` works (it used
+  to misparse `-rf` as a filename); `2>&1`/`>&1` are dropped as no-ops instead
+  of creating a file named `&1`; `0<` folds like `2>`; `>`/`<` redirect scans
+  ignore operators inside `"…"`; `cp -r` refuses to copy a directory into
+  itself or onto a file; `mv <dir>` onto a file reports `not a directory`;
+  `touch`/`ln`/`nano` gained the path-traversal guard; `calc sin(…)`-style
+  functions require `(` right after the name (`single(2)` is no longer `sin`);
+  `save` reports a genuine write failure instead of always claiming success;
+  the boot theme/prompt peek skips split buffer fragments; `pet` stats clamp to
+  0..100 on load; and readline PgUp now keeps the line you were typing (like
+  the Up arrow always did).
 
 ---
 
@@ -229,10 +293,12 @@ them now run:
 ### Shell power-ups
 - **Pipelines** — `cat file | grep x | sort | wc` (stdout→stdin between commands)
 - **Redirections** — `ls > out.txt`, `cat a >> b`, and `< input` redirection
+- **Heredocs** — `cat << EOF` reads body lines until `EOF` and feeds them to stdin
 - **Chaining** — `cmd1 && cmd2` (short-circuit), `cmd1 ; cmd2`
 - **Glob wildcards** — `cat /docs/*.txt`, `rm test_*` (matched against the VFS)
 - **TAB completion** — completes commands, aliases, and VFS paths at the prompt
 - **Ctrl+R** — reverse-i-search through command history
+- **`!!` / `!N`** — rerun the previous command, or history entry #N
 
 ### Scripting & persistence
 - `.nnsh` scripts: `run script.nnsh args…` with `set k=v`, `$var $1-$9 $@`, and one-line `if A == B then cmd`
@@ -452,7 +518,7 @@ g++ -O2 NoNameOS.cpp -o nonameos -lpthread
 | `top` | `top` | Show process snapshot |
 | `env` | `env` | Show environment variables |
 | `printenv` | `printenv` | Print environment variables |
-| `history` | `history` | Show command history |
+| `history` | `history [N\|-c]` | Show command history (last N, or `-c` to clear) |
 | `seq` | `seq <end>` | Print sequence of numbers |
 | `ping` | `ping [host]` | Simulated ping |
 | `watch` | `watch <cmd>` | Run a command repeatedly |
@@ -625,12 +691,12 @@ $ ./nonameos
 /_/ |_/\____/_/ |_|\__,_/_/ /_/ /_/\___/\____//____/
 
                     ═══════════════════════════════════════════
-                     v4.4.0 · Pure C++ OS Simulation
+                     v4.5.0 · Pure C++ OS Simulation
                     ═══════════════════════════════════════════
 
   [━━━━━━━━━━━━━━━━━━━━━━━━━] System ready
 
-  ✓ NoNameOS v4.4.0 booted successfully
+  ✓ NoNameOS v4.5.0 booted successfully
   Type help for available commands
   ↑↓ history  ←→ cursor  Backspace delete
 
@@ -916,6 +982,7 @@ Because naming things is hard. The author couldn't decide on a name, so... NoNam
 
 | Version | Lines | Games | Commands | Key Changes |
 |---------|-------|-------|----------|-------------|
+| **v4.5.0** | 9,748 | 54 | 305 | heredoc `<<` · `!!`/`!N` rerun · `history N`/`-c` · `keys`/`settings` · `2>` fold · expr bases+vars · deep-audit hardening |
 | **v4.4.0** | 9,318 | 54 | 303 | `hex` and `oct` number-base converters |
 | **v4.3.0** | 9,273 | 54 | 301 | motd (deterministic message of the day: POSIX/Termux/shell tips) |
 | **v4.2.0** | 9,010 | 54 | 299 | sha256sum (FIPS 180-4, in-process) · stat (type/mode/size/words) · rotating boot tip |

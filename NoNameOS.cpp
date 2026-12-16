@@ -45,6 +45,7 @@
 #include <optional>
 #include <iomanip>
 #include <cstring>
+#include <cerrno>
 #include <climits>
 #include <array>
 #include <regex>
@@ -73,6 +74,7 @@ static volatile sig_atomic_t g_term_saved = 0;
 static volatile sig_atomic_t g_sigint = 0;
 static bool g_quit = false;
 static bool g_stdin_eof = false;
+static bool g_line_aborted = false;  // readline_global: line abandoned via Ctrl+C
 static void sigint_handler(int) {
     g_sigint = 1;
 }
@@ -96,7 +98,7 @@ static void sigcont_handler(int) {
 }
 
 static const auto program_start = chrono::steady_clock::now();
-const string VERSION = "v4.4.0";
+const string VERSION = "v4.5.0";
 
 // v3.0 UNICODE RENDERING — global on/off/auto
 // When off (auto-detected or user-forced), all ornamental Unicode in output is
@@ -313,6 +315,35 @@ static vector<string> utf8_fold(const string& s, size_t width) {
     return out;
 }
 
+// True for a UTF-8 continuation byte (10xxxxxx)
+static bool utf8_is_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
+// Step back from a byte offset to the previous character boundary, so a
+// cursor never lands inside (or splits) a multibyte character.
+static size_t utf8_prev_boundary(const string& s, size_t pos) {
+    if (pos == 0) return 0;
+    pos--;
+    while (pos > 0 && utf8_is_cont((unsigned char)s[pos])) pos--;
+    return pos;
+}
+// Step forward from a character boundary to the next one.
+static size_t utf8_next_boundary(const string& s, size_t pos) {
+    pos++;
+    while (pos < s.size() && utf8_is_cont((unsigned char)s[pos])) pos++;
+    return pos;
+}
+// Display columns of s[0..pos): counts codepoints, not bytes, so terminal
+// cursor positioning doesn't drift on multibyte input.
+static size_t utf8_col_count(const string& s, size_t pos) {
+    size_t col = 0;
+    for (size_t i = 0; i < pos; ) {
+        size_t len = utf8_seq_len((unsigned char)s[i]);
+        if (i + len > pos) { col++; break; }   // partial char at prefix end (mid-type)
+        col++;
+        i += len;
+    }
+    return col;
+}
+
 // --- Pseudo-random engine (replaces weak srand/rand) ---
 static mt19937& rng() {
     static mt19937 gen(random_device{}());
@@ -323,20 +354,51 @@ static int rng_int(int lo, int hi) {
     return dist(rng());
 }
 
-// --- Expression evaluator (shared by `bc` and `calc2`) ---
+// --- Expression evaluator (shared by `bc`, `calc` and `calc2`) ---
 // Full recursive-descent parser supporting +, -, *, /, %, ^, parentheses,
-// unary minus, and operand grouping. Prints its own error messages on failure
-// so bad input is never silently swallowed nor yields a wrong partial result.
+// unary minus, operand grouping, 0x/0b/0o integer literals, and $name
+// variables (resolved from an optional variable table, e.g. `set` vars).
+// `%` is remainder (fmod) — the same role POSIX expr gives it. Prints its
+// own error messages on failure so bad input is never silently swallowed
+// nor yields a wrong partial result.
 namespace expr {
     struct Parser {
         const string& s;
         size_t i = 0;
         bool error = false;
+        const map<string,string>* vars = nullptr;  // optional $name table
         explicit Parser(const string& str) : s(str) {}
         char peek() const { return i < s.size() ? s[i] : '\0'; }
         void skipws() { while (i < s.size() && isspace((unsigned char)s[i])) i++; }
         bool number(double& out) {
             skipws();
+            // Base-prefixed integer literals: 0xFF hex, 0b1010 binary, 0o17 octal
+            if (i + 1 < s.size() && s[i] == '0') {
+                char p = s[i + 1];
+                int base = (p == 'x' || p == 'X') ? 16 : (p == 'b' || p == 'B') ? 2 : (p == 'o' || p == 'O') ? 8 : 0;
+                if (base) {
+                    size_t start = i + 2, j = start;
+                    bool has_digit = false;
+                    while (j < s.size()) {
+                        char c = s[j];
+                        bool okd = (base == 16) ? (isxdigit((unsigned char)c) != 0)
+                                 : (base == 2)  ? (c == '0' || c == '1')
+                                 :                (c >= '0' && c <= '7');
+                        if (!okd) break;
+                        j++; has_digit = true;
+                    }
+                    if (has_digit) {
+                        errno = 0;
+                        unsigned long long v = strtoull(s.substr(start, j - start).c_str(), nullptr, base);
+                        if (errno == ERANGE) { error = true; return false; }   // overflow: refuse rather than lie with a rounded double
+                        out = (double)v;
+                        i = j;
+                        return true;
+                    }
+                    // "0x" with no digits falls through: the plain "0" parses and
+                    // the leftover letter surfaces as a syntax error downstream.
+                }
+            }
             size_t start = i;
             bool has_digit = false;
             while (i < s.size() && isdigit((unsigned char)s[i])) { i++; has_digit = true; }
@@ -359,6 +421,20 @@ namespace expr {
                 return true;
             }
             if (peek() == ')') { error = true; return false; }
+            if (peek() == '$') {                              // $name variable
+                i++;
+                size_t start = i;
+                while (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == '_')) i++;
+                string name = s.substr(start, i - start);
+                if (name.empty() || !vars) { error = true; return false; }
+                auto it = vars->find(name);
+                if (it == vars->end()) { error = true; return false; }
+                double v;
+                Parser vp(it->second);   // values are plain expressions; no nested $ lookup
+                if (!vp.eval(v)) { error = true; return false; }
+                out = v;
+                return true;
+            }
             return number(out);
         }
         bool unary(double& out) {
@@ -415,8 +491,9 @@ namespace expr {
             return false;
         }
     };
-    inline bool evaluate(const string& s, double& out) {
+    inline bool evaluate(const string& s, double& out, const map<string,string>* vars = nullptr) {
         Parser p(s);
+        p.vars = vars;
         return p.eval(out);
     }
 }
@@ -553,6 +630,7 @@ string resolved_path(map<string,FSNode>& fs, const string& path, int depth = 0) 
 string help_text(const string& cmd) {
     static const map<string,string> ht = {
         {"help","show help or describe a command"},{"man","display manual page"},
+        {"keys","keyboard shortcuts cheat sheet"},{"settings","show theme/prompt/unicode/persistence status"},
         {"ls","list directory contents"},{"cd","change directory"},
         {"mkdir","create directory"},{"touch","create empty file"},
         {"cat","print file contents"},{"echo","write content to file"},
@@ -560,7 +638,7 @@ string help_text(const string& cmd) {
         {"mv","move or rename"},{"clear","clear screen"},
         {"exit","exit NoNameOS"},{"pwd","print working directory"},
         {"whoami","print current user"},{"date","print date and time"},
-        {"history","show command history"},{"grep","search file for pattern"},
+        {"history","show command history (-c clears, N tails)"},{"grep","search file for pattern"},
         {"find","find files by name"},{"locate","find files by pattern"},
         {"cfetch","system info"},{"ps","process list"},
         {"uname","system information"},{"uptime","system uptime"},
@@ -732,6 +810,11 @@ bool has_traversal(const string& path) {
 static string g_stdin_buf;
 static bool   g_stdin_live = false;
 
+// Heredoc: when the REPL sees `<<DELIM` it reads body lines until DELIM and
+// stashes them here; exec_segment consumes them as the command's stdin (once).
+static string g_heredoc_body;
+static bool   g_heredoc_live = false;
+
 // Script variables (`set x=1` in .nnsh scripts, $x substitution)
 static map<string,string> g_script_vars;
 
@@ -778,10 +861,24 @@ enum Key { KEY_NONE=0, KEY_UP=1000, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY
 //   ESC O A/B/C/D            arrow keys (application cursor mode)
 // Uses poll() to wait for the escape-sequence continuation so a lone ESC never
 // swallows the user's next real keystroke.
+// Escape-sequence state, kept across getkey calls so a partially received
+// sequence can never be left behind to be typed as garbage. File-scope (not
+// function-local) so context switches can discard a stale sequence via
+// input_reset() instead of carrying it into the next mode.
+static int g_key_pb[2] = {EOF, EOF};   // pushback buffer for partially-consumed escape bytes
+static string g_key_pend;              // escape sequence in progress
+
+// Discard any partial escape sequence / pushed-back bytes. Call at context
+// boundaries (fresh prompt line, cooked reads) so a lone ESC or half arrow
+// key left over from a game can't resurface as a phantom keystroke.
+static void input_reset() {
+    g_key_pb[0] = g_key_pb[1] = EOF;
+    g_key_pend.clear();
+}
+
 int getkey() {
-    static int pb[2] = {EOF, EOF}; // pushback buffer for partially-consumed escape bytes
-    static string pend;            // escape sequence in progress, kept across calls so its
-                                   // bytes can never be left behind to be typed as garbage
+    int (&pb)[2] = g_key_pb;
+    string& pend = g_key_pend;
     auto read_ch = [&]() -> int {
         if (pb[0] != EOF) { int c = pb[0]; pb[0] = pb[1]; pb[1] = EOF; return c; }
         if (peek_buf != EOF) { int c = peek_buf; peek_buf = EOF; return c; }
@@ -863,7 +960,6 @@ int getkey() {
     if (ch2 == 27) { pend.clear(); return KEY_ESC; }               // double ESC
     if (ch2 == 'O') {                                              // SS3: ESC O <key>
         while (pend.size() < 3) {
-            if (pend.size() > 4) { pend.clear(); return KEY_NONE; }
             b = wait_byte(120);
             if (b == EOF) return KEY_NONE;                         // stall; keep pending
             pend += (char)b;
@@ -903,9 +999,13 @@ int getkey() {
 }
 
 // Global readline with arrow key support for history navigation
-// NOTE: Input bytes 0x20..0xFF are inserted verbatim (raw UTF-8 supported). The cursor
-// is counted in bytes, so positioning can drift on terminals when wide multibyte chars are in use.
+// NOTE: Input bytes 0x20..0xFF are inserted verbatim (raw UTF-8 supported). The
+// cursor is counted in bytes but every edit/move snaps to UTF-8 character
+// boundaries (utf8_prev/next_boundary) and redraw positions by codepoint count
+// (utf8_col_count), so multibyte input no longer drifts the cursor.
 string readline_global(const vector<string>& history) {
+    input_reset();   // fresh line: drop any stale partial escape from a previous mode
+    g_line_aborted = false;
     string line;
     size_t cursor = 0;
     int hist_idx = (int)history.size();
@@ -933,7 +1033,9 @@ string readline_global(const vector<string>& history) {
 
     auto redraw_from = [&]() {
         cout << "\033[2K\r" << clr::prompt_sep << prompt_suffix << clr::reset << line << flush;
-        cout << "\r\033[" << (cursor + prompt_width) << "C" << flush;
+        // Position by codepoint count, not byte count — otherwise wide input
+        // pushes the visible cursor further right than the characters it spans.
+        cout << "\r\033[" << (utf8_col_count(line, cursor) + prompt_width) << "C" << flush;
     };
     auto redraw_rsearch = [&]() {
         // show latest match
@@ -1003,6 +1105,7 @@ string readline_global(const vector<string>& history) {
         if (g_sigint) {
             // Ctrl+C aborts the current input line and returns to the prompt
             g_sigint = 0;
+            g_line_aborted = true;
             cout << "\n";
             line.clear();
             return line;
@@ -1057,14 +1160,22 @@ string readline_global(const vector<string>& history) {
         }
         else if (k == KEY_LEFT) {
             if (cursor > 0) {
-                cursor--;
-                cout << "\033[D" << flush;
+                size_t nb = utf8_prev_boundary(line, cursor);
+                int cols = (int)utf8_col_count(line, cursor) - (int)utf8_col_count(line, nb);
+                if (cols < 1) cols = 1;
+                cursor = nb;
+                for (int c = 0; c < cols; c++) cout << "\033[D";
+                cout << flush;
             }
         }
         else if (k == KEY_RIGHT) {
             if (cursor < line.size()) {
-                cursor++;
-                cout << "\033[C" << flush;
+                size_t nb = utf8_next_boundary(line, cursor);
+                int cols = (int)utf8_col_count(line, nb) - (int)utf8_col_count(line, cursor);
+                if (cols < 1) cols = 1;
+                cursor = nb;
+                for (int c = 0; c < cols; c++) cout << "\033[C";
+                cout << flush;
             }
         }
         else if (k == KEY_HOME) {
@@ -1081,6 +1192,7 @@ string readline_global(const vector<string>& history) {
         }
         else if (k == KEY_PGUP) {
             if (hist_idx > 0) {
+                if (hist_idx == (int)history.size()) saved = line;   // keep the typed line for PgDn, like KEY_UP does
                 hist_idx = 0;
                 line = history[hist_idx];
                 cursor = line.size();
@@ -1097,14 +1209,16 @@ string readline_global(const vector<string>& history) {
         }
         else if (k == KEY_DEL) {
             if (cursor < line.size()) {
-                line.erase(cursor, 1);
+                size_t e = utf8_next_boundary(line, cursor);
+                line.erase(cursor, e - cursor);   // delete the whole char, never split one
                 redraw_from();
             }
         }
         else if (k == 127 || k == 8) { // Backspace
             if (cursor > 0) {
-                line.erase(cursor - 1, 1);
-                cursor--;
+                size_t s0 = utf8_prev_boundary(line, cursor);
+                line.erase(s0, cursor - s0);      // delete the whole char, never split one
+                cursor = s0;
                 redraw_from();
             }
         }
@@ -1133,8 +1247,10 @@ optional<string> vfs_read(const string& path, map<string,FSNode>& fs, const stri
 string cooked_readline() {
     // Flush any raw bytes left over from a game loop (e.g. the tail of a
     // half-received escape sequence) so they can't leak into the cooked read
-    // or be echoed on screen.
+    // or be echoed on screen. The drain alone can't clear a lone ESC held in
+    // getkey's pend buffer, so reset the escape state explicitly too.
     while (kbhit()) (void)getkey();
+    input_reset();
     // If we never entered raw mode (non-tty stdin, or TerminalGuard inactive),
     // just read a line normally — never touch termios with a stale/zeroed struct.
     if (g_term_saved == 0) {
@@ -1183,7 +1299,7 @@ const set<string> ALL_COMMANDS = {
     "echo","emoji","emoticon","encode","env","epoch","exit","factor","fib","find","fire",
     "fishing","flappy","fold","fortune","free","gauge","geoip","gg","glhf","goose","gpt",
     "grep","guess","hack","hacker","hangman","hash","head","help","hex","hexdump","higherlower",
-    "history","hostname","ip","ipcalc","joke","jumble","kernel","keytest","kitchen",
+    "history","hostname","ip","ipcalc","joke","jumble","kernel","keys","keytest","kitchen",
     "konami","lenny","life","lightsout","llm","ln","load","loading","locate","log",
     "logout","lolcat","lowercase","ls","lsblk","lscpu","lsusb","mac","man","mastermind",
     "matrix","maze","md5","meaning","mem","memory","mine","minesweeper","mkdir","morse","motd",
@@ -1193,7 +1309,7 @@ const set<string> ALL_COMMANDS = {
     "progress","prompt","ps","puzzle","pwd","qr","quiz","quote","rabbit","rain",
     "rainbow","random","reaction","regex","repeat","report","rev","reverse","rick",
     "rickroll","rm","roman","rot13","roulette","rps","run","sandwich","save","scrabble",
-    "seq","set","sha1","sha1sum","sha256sum","sheep","shell","shrug","shuf","shutdown","simon",
+    "seq","set","settings","sha1","sha1sum","sha256sum","sheep","shell","shrug","shuf","shutdown","simon",
     "sine","sl","sleep","slotmachine","slots","snake","snow","sort","sparkline","spinner",
     "starfield","starwars","stat","stats","stopwatch","stream","su","sudo",
     "sudo-make-sandwich","sudoku","tableflip","tail","tee","tetris","theme","tictactoe",
@@ -1486,7 +1602,7 @@ void cmd_alarm(const string& args) {
 void cmd_bc(const string& args, map<string,FSNode>&, const string&) {
     if (args.empty()) { cout << "Usage: bc <expression>\n"; return; }
     double result;
-    if (expr::evaluate(args, result)) {
+    if (expr::evaluate(args, result, &g_script_vars)) {
         cout << "= " << result << "\n";
     } else {
         cout << "\033[31merror:\033[0m division by zero or invalid expression.\n";
@@ -3088,7 +3204,7 @@ void cmd_uptime2() {
 void cmd_calc2(const string& args) {
     if (args.empty()) { cout << "Usage: calc2 <expr>\n"; return; }
     double result;
-    if (expr::evaluate(args, result)) {
+    if (expr::evaluate(args, result, &g_script_vars)) {
         cout << "  " << clr::cyan << "= " << result << clr::reset << "\n\n";
     } else {
         cout << "  " << clr::error << "error: invalid expression" << clr::reset << "\n\n";
@@ -5033,21 +5149,21 @@ static string persist_path() {
 }
 static bool persist_enabled = true;
 
-static void persist_save(const map<string,FSNode>& fs,
+static bool persist_save(const map<string,FSNode>& fs,
                          const map<string,string>& aliases,
                          const vector<string>& users) {
-    if (!persist_enabled) return;
+    if (!persist_enabled) return true;   // nothing to do — not a failure
     // Write to a unique temp file in the same directory, then rename: a crash
     // mid-save must not truncate the only copy of the session, and mkstemp
     // prevents following a pre-planted symlink at a predictable temp path.
     string tmp_path = persist_path() + ".XXXXXX";
     int tmp_fd = mkstemp(tmp_path.data());
-    if (tmp_fd < 0) return;
+    if (tmp_fd < 0) return false;
     FILE* f = fdopen(tmp_fd, "w");
     if (!f) {
         close(tmp_fd);
         remove(tmp_path.c_str());
-        return;
+        return false;
     }
     fprintf(f, "NNOS3\n");
     fprintf(f, "T %s\n", g_theme_name.c_str());
@@ -5067,11 +5183,13 @@ static void persist_save(const map<string,FSNode>& fs,
     }
     if (fclose(f) != 0) {
         remove(tmp_path.c_str()); // write failed: keep the previous session file
-        return;
+        return false;
     }
     if (rename(tmp_path.c_str(), persist_path().c_str()) != 0) {
         remove(tmp_path.c_str()); // rename failed: don't leave stale .tmp files
+        return false;
     }
+    return true;
 }
 
 static bool persist_load(map<string,FSNode>& fs,
@@ -5520,6 +5638,13 @@ static void pet_load(map<string,FSNode>& fs, PetState& p) {
     if (getline(is, f, '|')) p.energy = atoi(f.c_str());
     if (getline(is, f, '|')) p.clean = atoi(f.c_str());
     if (getline(is, f, '|')) p.last = atoll(f.c_str());
+    // Clamp loaded stats to 0..100 — a hand-edited/corrupt save must not be
+    // able to draw a 99999-block progress bar or push mood out of range.
+    auto clamp100 = [](int v){ return max(0, min(100, v)); };
+    p.hunger = clamp100(p.hunger);
+    p.happy  = clamp100(p.happy);
+    p.energy = clamp100(p.energy);
+    p.clean  = clamp100(p.clean);
     long long now = (long long)time(nullptr);
     long long hrs = p.last ? (now - p.last) / 3600 : 0;
     hrs = min<long long>(hrs, 72);
@@ -5755,6 +5880,27 @@ static void cmd_motd() {
         cout << "  " << clr::warning << "• " << clr::reset << clr::white << tip << clr::reset << "\n";
     cout << "  " << clr::dgray << vsep(48) << clr::reset << "\n";
     cout << "  " << clr::muted << "POSIX · Termux · shell — built in, no network" << clr::reset << "\n\n";
+}
+
+static void cmd_keys() {
+    cout << "\n  " << clr::bold << clr::header << "Keyboard shortcuts" << clr::reset << "  " << clr::muted << "(interactive prompt)" << clr::reset << "\n";
+    cout << "  " << clr::dgray << vsep(48) << clr::reset << "\n";
+    auto row = [](const string& k, const string& what) {
+        string kk = k;
+        kk.resize(16, ' ');
+        cout << "  " << clr::lcyan << kk << clr::reset << " " << clr::gray << what << clr::reset << "\n";
+    };
+    row("TAB", "complete command or path (lists all matches)");
+    row("Ctrl+R", "reverse-search history; Up/Down cycle, Enter accept, Esc cancel");
+    row("Up / Down", "previous / next history entry");
+    row("PgUp / PgDn", "oldest history entry / the line being typed");
+    row("Left / Right", "move the cursor");
+    row("Home / End", "start / end of line");
+    row("Backspace / Delete", "delete before / at the cursor");
+    row("Ctrl+C", "abandon the current line");
+    row("Enter", "run the command");
+    cout << "  " << clr::dgray << vsep(48) << clr::reset << "\n";
+    cout << "  " << clr::muted << "Boot menu: Up/Down or 1-3, then Enter." << clr::reset << "\n\n";
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -6752,6 +6898,22 @@ static int run_selftest() {
     check("help registry", !help_text("ls").empty() && ALL_COMMANDS.count("ls") == 1);
     check("command entrypoint", ALL_COMMANDS.count("help") == 1 && ALL_COMMANDS.count("exit") == 1);
     check("motd entrypoint", ALL_COMMANDS.count("motd") == 1 && !help_text("motd").empty());
+    check("keys entrypoint", ALL_COMMANDS.count("keys") == 1 && !help_text("keys").empty());
+    check("settings entrypoint", ALL_COMMANDS.count("settings") == 1 && !help_text("settings").empty());
+    check("hex literal", expr::evaluate("0xFF + 1", value) && value == 256);
+    check("binary literal", expr::evaluate("0b1010 * 2", value) && value == 20);
+    check("octal literal", expr::evaluate("0o17", value) && value == 15);
+    {
+        map<string,string> tv = {{"x", "21"}};
+        check("expr variables", expr::evaluate("$x + 1", value, &tv) && value == 22);
+    }
+    {
+        // readline cursor helpers: boundaries snap to whole UTF-8 chars
+        const string w = "a\xC3\xA9z";   // a + e-acute (2 bytes) + z
+        check("utf8 cursor helpers",
+              utf8_prev_boundary(w, 4) == 3 && utf8_next_boundary(w, 1) == 3 &&
+              utf8_col_count(w, 3) == 2 && utf8_col_count(w, 4) == 3);
+    }
 
     cout << "selftest: " << passed << " passed, " << failed << " failed\n";
     return failed == 0 ? 0 : 1;
@@ -6783,7 +6945,13 @@ static int run_selftest() {
             char lb[4096];
             if (fgets(lb, sizeof(lb), cf) && string(lb).rfind("NNOS3", 0) == 0) {
                 while (fgets(lb, sizeof(lb), cf)) {
-                    string l(lb); while (!l.empty() && (l.back()=='\n'||l.back()=='\r')) l.pop_back();
+                    string l(lb);
+                    // A line longer than the buffer arrives split across fgets
+                    // calls; a mid-line fragment could masquerade as a T/P/Y
+                    // record (e.g. file content starting with "P "). Parse only
+                    // complete lines.
+                    if (l.size() == sizeof(lb) - 1 && l.back() != '\n') continue;
+                    while (!l.empty() && (l.back()=='\n'||l.back()=='\r')) l.pop_back();
                     if (l.rfind("T ", 0) == 0) apply_theme(l.substr(2));
                     else if (l.rfind("P ", 0) == 0) g_prompt_fmt = vfs_unescape(l.substr(2));
                     else if (l.rfind("Y ", 0) == 0) g_unicode = (l.substr(2) == "1");
@@ -6856,8 +7024,7 @@ static int run_selftest() {
 
     // Success message
     cout << "  " << clr::success << uni("✓","+") << " " << clr::bold << "NoNameOS " << VERSION << " booted successfully" << clr::reset << "\n";
-    cout << "  " << clr::muted << "Type " << clr::lcyan << "help" << clr::muted << " for available commands" << clr::reset << "\n";
-    cout << "  " << clr::dgray << "↑↓ history  ←→ cursor  Backspace delete" << clr::reset << "\n\n";
+    cout << "  " << clr::dgray << "Type " << clr::lcyan << "help" << clr::reset << clr::dgray << " for commands · " << clr::lcyan << "keys" << clr::reset << clr::dgray << " for shortcuts" << clr::reset << "\n\n";
     boot_delay(safe_boot ? 0 : 400);
     if (recovery_boot) {
         const int action = recovery_menu();
@@ -6958,11 +7125,76 @@ static int run_selftest() {
         seg = (b == string::npos) ? "" : seg.substr(b, e - b + 1);
         if (seg.empty()) return true;
 
+        // v4.5: `2>` / `1>` (fd-prefixed redirects). NoNameOS has ONE output
+        // stream — cout carries errors too — so there is no separate stderr to
+        // split off. Fold the fd digit into a plain `>` redirect (instead of
+        // leaving a stray "2" argument behind, the old silent misparse) so
+        // `cmd 2> file` behaves like `cmd > file`. `N>&M` dups are a no-op
+        // here (one stream) and are dropped whole, never turned into a file
+        // named "&M"; `0<` folds like `2>` (the digit must start a word).
+        {
+            bool dq = false;
+            for (size_t q = 0; q < seg.size(); ) {
+                if (seg[q] == '"') { dq = !dq; q++; continue; }
+                if (dq) { q++; continue; }
+                bool word_start = (q == 0 || seg[q-1] == ' ' || seg[q-1] == '\t');
+                if (!word_start) { q++; continue; }
+                if (seg[q] >= '0' && seg[q] <= '9' && q + 1 < seg.size() && seg[q+1] == '>') {
+                    if (q + 2 < seg.size() && seg[q+2] == '&') {
+                        size_t len = 3;   // "2>&" (+ one digit for "2>&1")
+                        if (q + 3 < seg.size() && seg[q+3] >= '0' && seg[q+3] <= '9') len = 4;
+                        seg.erase(q, len);
+                    } else {
+                        seg.erase(q, 1);   // drop the fd digit; the `>` below handles the rest
+                    }
+                    continue;   // no q++: re-check from the same spot (boundary may have shifted)
+                }
+                if (seg[q] >= '0' && seg[q] <= '9' && q + 1 < seg.size() && seg[q+1] == '<' &&
+                    (q + 2 >= seg.size() || seg[q+2] != '<')) {
+                    seg.erase(q, 1);       // `0< file` — drop the fd digit
+                    continue;
+                }
+                if (seg[q] == '>' && q + 1 < seg.size() && seg[q+1] == '&') {
+                    size_t len = 2;        // bare ">&1" dup: also a no-op
+                    if (q + 2 < seg.size() && seg[q+2] >= '0' && seg[q+2] <= '9') len = 3;
+                    seg.erase(q, len);
+                    continue;
+                }
+                q++;
+            }
+        }
+
+        // v4.5: heredoc body injected by the REPL (`<<DELIM` ... `DELIM`) —
+        // feeds the command's stdin exactly like `< file` would. Consumed once.
+        if (g_heredoc_live) {
+            g_heredoc_live = false;
+            g_stdin_live = true;
+            g_stdin_buf = g_heredoc_body;
+            g_heredoc_body.clear();
+        }
+
         // input redirect < file (overrides piped stdin when present)
         {
-            size_t lt = seg.find('<');
-            bool prev_lt = lt != string::npos && lt > 0 && seg[lt-1] == '<';
-            if (lt != string::npos && !prev_lt) {
+            // First unquoted `<` that is not part of a `<<` heredoc marker
+            // (skip pairs). Quote-aware like the fd-fold scan above, so a
+            // `>`/`<` inside "…" is data, not an operator.
+            size_t lt = string::npos;
+            bool saw_heredoc = false;
+            bool dq = false;
+            for (size_t q = 0; q < seg.size(); q++) {
+                if (seg[q] == '"') { dq = !dq; continue; }
+                if (dq || seg[q] != '<') continue;
+                if (q + 1 < seg.size() && seg[q+1] == '<') { saw_heredoc = true; q++; continue; }
+                lt = q; break;
+            }
+            if (lt == string::npos && saw_heredoc) {
+                // `<<` reaching here means no REPL collected a body (e.g. a
+                // .nnsh script line) — better an error than the old silent
+                // "treat as < with a garbage filename" misparse.
+                cout << "\033[31merror:\033[0m heredoc `<<` is only supported on an interactive prompt line\n";
+                return false;
+            }
+            if (lt != string::npos) {
                 string after;
                 istringstream is(seg.substr(lt + 1)); is >> after;
                 if (!after.empty()) {
@@ -6981,7 +7213,10 @@ static int run_selftest() {
         string redir_file; bool append_mode = false;
         {
             size_t pos = string::npos;
+            bool dq = false;
             for (size_t i = 0; i < seg.size(); i++) {
+                if (seg[i] == '"') { dq = !dq; continue; }
+                if (dq) continue;   // a > inside "…" is data, not an operator
                 if ((seg[i] == '>' ) && seg.find('>', i+1) != i+1 && pos == string::npos) { pos = i; append_mode = false; }
                 if (seg[i] == '>' && i + 1 < seg.size() && seg[i+1] == '>') { pos = i; append_mode = true; break; }
             }
@@ -7075,9 +7310,10 @@ static int run_selftest() {
             section("v4.1.0 Games", "roulette, slotmachine, towers, poker\ndarts, bowling");
             section("v4.1.0 Tools", "emoticon, qr, barcode, asciiart");
             section("v4.4.0 Shell", "motd");
+            section("v4.5.0 Shell", "keys, settings · heredoc << · history -c/N · !! / !N rerun\nbrowse with: help <cmd> · man <cmd> · type `keys` for shortcuts");
 
             cout << "\n  " << clr::dgray << vsep(42) << clr::reset << "\n";
-            cout << "  " << clr::dim << "Tip: " << clr::muted << "type " << clr::lcyan << "help <cmd>" << clr::muted << " or " << clr::lcyan << "man <cmd>" << clr::muted << " for details" << clr::reset << "\n\n";
+            cout << "  " << clr::dim << "Tip: " << clr::muted << "type " << clr::lcyan << "help <cmd>" << clr::muted << ", " << clr::lcyan << "man <cmd>" << clr::muted << ", " << clr::lcyan << "keys" << clr::muted << " or " << clr::lcyan << "settings" << clr::muted << " for details" << clr::reset << "\n\n";
         } 
         else if (cmd == "ls") {
             if (args == "/") { cout << "\n  " << clr::cyan << "Here be dragons. 🐉" << clr::reset << "\n\n"; }
@@ -7124,8 +7360,15 @@ static int run_selftest() {
                         continue;
                     }
                     path += part + "/";
-                    if (file_system.find(path) == file_system.end()) {
+                    auto it = file_system.find(path);
+                    if (it == file_system.end()) {
                         file_system[path] = FSNode(true, "");
+                    } else if (!it->second.is_dir) {
+                        // A component already exists as a file — refuse to create
+                        // a directory through/under it (POSIX: not a directory).
+                        cout << "\033[31merror:\033[0m mkdir: " << part << ": not a directory\n";
+                        ok = false;
+                        break;
                     }
                 }
             }
@@ -7155,7 +7398,7 @@ static int run_selftest() {
             if (first_space != string::npos) {
                 string filename = args.substr(0, first_space);
                 string content = args.substr(first_space + 1);
-                if (!content.empty() && content.front() == '"' && content.back() == '"') {
+                if (content.length() >= 2 && content.front() == '"' && content.back() == '"') {
                     content = content.substr(1, content.length() - 2);
                 }
                 if (filename.empty()) {
@@ -7195,7 +7438,7 @@ static int run_selftest() {
             }
         }
         else if (cmd == "rm") {
-            if (args.empty()) { cout << "Usage: rm [-r] <name>\n"; }
+            if (args.empty()) { cout << "Usage: rm [-r|-rf] <name>\n"; }
             else if (args == "-rf /" || args == "-rf /*" || args == "-r /" || args == "-r /*") {
                 cout << "\n  " << clr::error << "☢ NUCLEAR LAUNCH DENIED ☢" << clr::reset << "\n";
                 cout << "  " << clr::dgray << "(This terminal doesn't have that kind of power)" << clr::reset << "\n\n";
@@ -7214,8 +7457,17 @@ static int run_selftest() {
                     }
                     return key;
                 };
-                if (args.rfind("-r ", 0) == 0) {
-                    string dirname = args.substr(3);
+                // Accept both "-r " and "-rf " (the latter used to fall through
+                // to the file branch and report "-rf" as a missing filename).
+                bool recursive = false; size_t dstart = 0;
+                if (args.rfind("-r ", 0) == 0) { recursive = true; dstart = 3; }
+                else if (args.rfind("-rf ", 0) == 0) { recursive = true; dstart = 4; }
+                if (recursive) {
+                    string dirname = args.substr(dstart);
+                    // Trim so "-rf  /" (extra spaces) still hits the root guard
+                    size_t nb = dirname.find_first_not_of(" \t");
+                    size_t ne = dirname.find_last_not_of(" \t");
+                    dirname = (nb == string::npos) ? "" : dirname.substr(nb, (ne == string::npos ? dirname.size() : ne - nb + 1));
                     string dpath = resolve_user_path(dirname, current_dir);
                     if (!dpath.empty() && dpath.back() != '/') dpath += "/";
                     if (dpath == "/") {
@@ -7255,7 +7507,7 @@ static int run_selftest() {
             }
         }
         else if (cmd == "clear") cout << "\033[2J\033[1;1H";
-        else if (cmd == "exit") { g_quit = true; return true; }
+        else if (cmd == "exit") { g_quit = true; return flush_out(); }   // flush_out: never leave cout swapped onto the dying sink
         else if (cmd == "play") {
             // Launch the AsciiDash obstacle runner; optionally load a custom map from VFS
             if (args.empty()) {
@@ -7315,9 +7567,30 @@ static int run_selftest() {
             cout << clr::bold << clr::white << buf << clr::reset << clr::dgray << "  (" << iso << ")" << clr::reset << "\n";
         }
         else if (cmd == "history") {
-            // Display the current shell session's command history with line numbers
-            for (size_t i = 0; i < cmd_history.size(); i++) {
-                cout << "  " << (i + 1) << "  " << cmd_history[i] << "\n";
+            // Display the current shell session's command history with line
+            // numbers. `history -c` clears it; `history N` shows the last N.
+            string a = args;
+            size_t ab = a.find_first_not_of(" \t");
+            a = (ab == string::npos) ? "" : a.substr(ab);
+            while (!a.empty() && (a.back() == ' ' || a.back() == '\t')) a.pop_back();
+            if (a == "-c") {
+                size_t n = cmd_history.size();
+                cmd_history.clear();
+                cout << "  History cleared (" << n << " entries).\n";
+            } else {
+                size_t from = 0;
+                bool bad = false;
+                if (!a.empty()) {
+                    for (char c : a) if (!isdigit((unsigned char)c)) { bad = true; break; }
+                    if (!bad) {
+                        long n = atol(a.c_str());
+                        if (n > 0 && (size_t)n < cmd_history.size()) from = cmd_history.size() - (size_t)n;
+                    }
+                }
+                if (bad) cout << "Usage: history | history N | history -c\n";
+                else if (cmd_history.empty()) cout << "  (history is empty)\n";
+                else for (size_t i = from; i < cmd_history.size(); i++)
+                    cout << "  " << (i + 1) << "  " << cmd_history[i] << "\n";
             }
         }
         else if (cmd == "grep") {
@@ -7588,13 +7861,25 @@ static int run_selftest() {
                                 dfull += bname;
                                 if (dfull.back() != '/') dfull += "/";
                             }
+                            bool dst_blocked = false;
+                            if (file_system.find(dfull) != file_system.end() && !file_system[dfull].is_dir) {
+                                // dest exists as a FILE — POSIX: not a directory
+                                cout << "\033[31merror:\033[0m cp: " << dst << ": not a directory\n";
+                                dst_blocked = true;
+                            } else if (dfull.rfind(sfull, 0) == 0) {
+                                // dest is the source itself or nested under it — copying
+                                // a directory into itself would loop / self-nest
+                                cout << "\033[31merror:\033[0m cp: cannot copy a directory into itself\n";
+                                dst_blocked = true;
+                            }
                             bool src_exists = false;
                             for (const auto& [path, node] : file_system)
                                 if (path.rfind(sfull, 0) == 0) { src_exists = true; break; }
-                            if (!src_exists) {
+                            if (dst_blocked) {
+                                // already reported
+                            } else if (!src_exists) {
                                 cout << "\033[31merror:\033[0m source directory not found.\033[0m\n";
                             } else {
-                                file_system[dfull] = FSNode(true, "");
                                 vector<pair<string,FSNode>> to_copy;
                                 for (const auto& [path, node] : file_system) {
                                     if (path.rfind(sfull, 0) == 0) {
@@ -7602,6 +7887,10 @@ static int run_selftest() {
                                         to_copy.push_back({dfull + rel, node});
                                     }
                                 }
+                                // Create the dest dir AFTER collecting, so a dest nested
+                                // under the source can't be copied into itself.
+                                if (file_system.find(dfull) == file_system.end())
+                                    file_system[dfull] = FSNode(true, "");
                                 for (const auto& [path, node] : to_copy) {
                                     file_system[path] = node;
                                 }
@@ -7667,6 +7956,10 @@ static int run_selftest() {
                         if (src_dir_exists) {
                             string full_dst_dir = full_dst;
                             if (!full_dst_dir.empty() && full_dst_dir.back() != '/') full_dst_dir += "/";
+                            if (file_system.find(full_dst) != file_system.end() && !file_system[full_dst].is_dir) {
+                                // dest exists as a FILE — POSIX refuses to overwrite it with a dir
+                                cout << "\033[31merror:\033[0m mv: " << dst << ": not a directory\n";
+                            } else {
                             if (file_system.find(full_dst) != file_system.end() && file_system[full_dst].is_dir) {
                                 // moving a directory into an existing directory: nest it, don't merge
                                 string basename_src = full_src;
@@ -7686,6 +7979,7 @@ static int run_selftest() {
                                     file_system.erase(p);
                                 }
                                 cout << "\033[32mMoved directory " << src << " -> " << dst << "\033[0m\n";
+                            }
                             }
                         } else cout << "\033[31merror:\033[0m source not found.\n";
                     }
@@ -7889,7 +8183,7 @@ static int run_selftest() {
                     {"touch", "TOUCH(1)\t\tUser Commands\n\nNAME\n\ttouch - create an empty file\n\nSYNOPSIS\n\ttouch <file>\n\nDESCRIPTION\n\tCreate an empty file in the VFS. No-op if file already exists."},
                     {"cat", "CAT(1)\t\t\tUser Commands\n\nNAME\n\tcat - concatenate and print files\n\nSYNOPSIS\n\tcat <file>\n\nDESCRIPTION\n\tDisplay the contents of a VFS file to the terminal."},
                     {"echo", "ECHO(1)\t\t\tUser Commands\n\nNAME\n\techo - write content to a file\n\nSYNOPSIS\n\techo <file> <content>\n\nDESCRIPTION\n\tWrite quoted or unquoted text to a VFS file."},
-                    {"rm", "RM(1)\t\t\tUser Commands\n\nNAME\n\trm - remove files or directories\n\nSYNOPSIS\n\trm <name>\n\nDESCRIPTION\n\tRemove a file or directory from the VFS."},
+                    {"rm", "RM(1)\t\t\tUser Commands\n\nNAME\n\trm - remove files or directories\n\nSYNOPSIS\n\trm [-r|-rf] <name>\n\nDESCRIPTION\n\tRemove a file or directory from the VFS. Directories are moved to\n\t/trash (rm -r for recursive); nothing is truly deleted."},
                     {"grep", "GREP(1)\t\t\tUser Commands\n\nNAME\n\tgrep - search for patterns in a file\n\nSYNOPSIS\n\tgrep <pattern> <file>\n\nDESCRIPTION\n\tSearch for lines containing a pattern in a VFS file."},
                     {"find", "FIND(1)\t\t\tUser Commands\n\nNAME\n\tfind - search for files by name\n\nSYNOPSIS\n\tfind <name>\n\nDESCRIPTION\n\tRecursively search and print all VFS paths matching the given name."},
                     {"calc", "CALC(1)\t\t\tUser Commands\n\nNAME\n\tcalc - arithmetic calculator\n\nSYNOPSIS\n\tcalc <expression>\n\nDESCRIPTION\n\tEvaluate a mathematical expression (supports + - * / with operator precedence)."},
@@ -7916,12 +8210,14 @@ static int run_selftest() {
                     {"cal", "CAL(1)\t\t\tUser Commands\n\nNAME\n\tcal - display calendar\n\nSYNOPSIS\n\tcal\n\nDESCRIPTION\n\tDisplay the current month's calendar with today highlighted."},
                     {"rainbow", "RAINBOW(1)\t\tUser Commands\n\nNAME\n\trainbow - rainbow text\n\nSYNOPSIS\n\trainbow [message]\n\nDESCRIPTION\n\tPrint text with rainbow color cycling animation."},
                     {"man", "MAN(1)\t\t\tUser Commands\n\nNAME\n\tman - display manual pages\n\nSYNOPSIS\n\tman <command>\n\nDESCRIPTION\n\tDisplay the manual page for a given command."},
+                    {"keys", "KEYS(1)\t\t\tUser Commands\n\nNAME\n\tkeys - keyboard shortcuts cheat sheet\n\nSYNOPSIS\n\tkeys\n\nDESCRIPTION\n\tTAB completes a command or path and lists matches.\n\tCtrl+R reverse-searches history (Up/Down cycle, Enter accept, Esc cancel).\n\tUp/Down and PgUp/PgDn walk history; Left/Right, Home and End move the cursor.\n\tBackspace/Delete edit; Ctrl+C abandons the current line."},
+                    {"settings", "SETTINGS(1)\t\tUser Commands\n\nNAME\n\tsettings - show current options\n\nSYNOPSIS\n\tsettings\n\nDESCRIPTION\n\tPrint the active theme, prompt template, Unicode mode and\n\tpersistence state, plus the commands that change each.\n\tValues are stored in ~/.nonameos.vfs and survive sessions."},
                     {"help", "HELP(1)\t\t\tUser Commands\n\nNAME\n\thelp - show available commands\n\nSYNOPSIS\n\thelp\n\nDESCRIPTION\n\tDisplay a categorized list of all available NoNameOS commands."},
                     {"clear", "CLEAR(1)\t\tUser Commands\n\nNAME\n\tclear - clear terminal screen\n\nSYNOPSIS\n\tclear\n\nDESCRIPTION\n\tClear the terminal display."},
                     {"exit", "EXIT(1)\t\t\tUser Commands\n\nNAME\n\texit - exit NoNameOS\n\nSYNOPSIS\n\texit\n\nDESCRIPTION\n\tExit the NoNameOS shell and return to the real terminal."},
                     {"whoami", "WHOAMI(1)\t\tUser Commands\n\nNAME\n\twhoami - print current user\n\nSYNOPSIS\n\twhoami\n\nDESCRIPTION\n\tDisplay the current logged-in user name."},
                     {"date", "DATE(1)\t\t\tUser Commands\n\nNAME\n\tdate - print system date and time\n\nSYNOPSIS\n\tdate\n\nDESCRIPTION\n\tDisplay the current system date and time."},
-                    {"history", "HISTORY(1)\t\tUser Commands\n\nNAME\n\thistory - command history\n\nSYNOPSIS\n\thistory\n\nDESCRIPTION\n\tDisplay the list of previously entered commands with line numbers."},
+                    {"history", "HISTORY(1)\t\tUser Commands\n\nNAME\n\thistory - command history\n\nSYNOPSIS\n\thistory [-c | N]\n\nDESCRIPTION\n\tDisplay the list of previously entered commands with line numbers.\n\tWith N, show only the last N entries. `history -c` clears the list.\n\t`!!` reruns the previous command and `!N` reruns history entry #N."},
                     {"pwd", "PWD(1)\t\t\tUser Commands\n\nNAME\n\tpwd - print working directory\n\nSYNOPSIS\n\tpwd\n\nDESCRIPTION\n\tPrint the absolute path of the current working directory."},
                     {"tictactoe", "TICTACTOE(1)\t\tGame Commands\n\nNAME\n\ttictactoe - play tic-tac-toe against AI\n\nSYNOPSIS\n\ttictactoe (or ttt)\n\nDESCRIPTION\n\tPlay tic-tac-toe on a 3x3 grid against a minimax AI. You are X, AI is O."},
                     {"ttt", "TTT(1)\t\t\tGame Commands\n\nNAME\n\tttt - alias for tictactoe\n\nSYNOPSIS\n\tttt\n\nDESCRIPTION\n\tSame as tictactoe."},
@@ -7973,11 +8269,15 @@ static int run_selftest() {
                     cout << "\n";
                 } else {
                     cout << "\033[31merror:\033[0m no manual entry for " << args << "\n";
+                    string sug = closest_cmd(args);
+                    if (!sug.empty())
+                        cout << "  Did you mean " << sug << "? Try: man " << sug << "\n";
                 }
             }
         }
         else if (cmd == "touch") {
             if (args.empty()) { cout << "Usage: touch <file>\n"; }
+            else if (has_traversal(args)) { cout << "\033[31merror:\033[0m path traversal not allowed.\n"; }
             else {
                 string fullpath = resolve_user_path(args, current_dir);
                 if (file_system.find(fullpath) == file_system.end()) {
@@ -8149,6 +8449,7 @@ static int run_selftest() {
                 string target, link;
                 ss >> target >> link;
                 if (target.empty() || link.empty()) { cout << "Usage: ln -s <target> <link>\n"; }
+                else if (has_traversal(target) || has_traversal(link)) { cout << "\033[31merror:\033[0m path traversal not allowed.\n"; }
                 else {
                     string lp = resolve_user_path(link, current_dir);
                     file_system[lp] = FSNode(false, "");
@@ -8169,6 +8470,14 @@ static int run_selftest() {
                         string tn = p.substr(trash_dir.length());
                         size_t us = tn.find('_');
                         if (us != string::npos) tn = tn.substr(us + 1);
+                        // unique_trash_key inserts a collision counter: <ts>_<n>_<name>
+                        size_t us2 = tn.find('_');
+                        if (us2 != string::npos) {
+                            string maybe = tn.substr(0, us2);
+                            bool alldig = !maybe.empty();
+                            for (char c : maybe) if (!isdigit((unsigned char)c)) { alldig = false; break; }
+                            if (alldig) tn = tn.substr(us2 + 1);
+                        }
                         cout << tn << "\n";
                         empty = false;
                     }
@@ -8194,6 +8503,8 @@ static int run_selftest() {
         else if (cmd == "nano") {
             if (args.empty()) {
                 cout << "Usage: nano <filename>\n";
+            } else if (has_traversal(args)) {
+                cout << "\033[31merror:\033[0m path traversal not allowed.\n";
             } else {
                 string fullpath = resolve_user_path(args, current_dir);
                 cout << "\033[33m--- nano: " << args << " ---\033[0m\n";
@@ -8217,9 +8528,10 @@ static int run_selftest() {
                 cout << "Usage: calc <expr> (e.g. calc 2+3*4, calc (2+3)*4, calc 2^10)\n";
             } else {
                 string a = args;
-                // Check for scientific functions
+                // Check for scientific functions (name must be followed by '(' —
+                // a bare prefix match would eat e.g. "single(2)" as sin)
                 auto sci_func = [&](const string& fname, auto func, bool deg) -> bool {
-                    if (a.rfind(fname, 0) == 0) {
+                    if (a.rfind(fname, 0) == 0 && a.size() > fname.size() && a[fname.size()] == '(') {
                         size_t ps = a.find('(');
                         size_t pe = a.find(')');
                         if (ps != string::npos && pe != string::npos) {
@@ -8239,7 +8551,7 @@ static int run_selftest() {
                 else if (sci_func("tan", [](double x) { return tan(x); }, true)) {}
                 else if (sci_func("sqrt", [](double x) { return sqrt(x); }, false)) {}
                 else if (sci_func("log", [](double x) { return log(x); }, false)) {}
-                else if (a.rfind("pow", 0) == 0) {
+                else if (a.rfind("pow", 0) == 0 && (a.size() == 3 || a[3] == '(')) {
                     size_t ps = a.find('(');
                     size_t comma = a.find(',');
                     size_t pe = a.find(')');
@@ -8255,7 +8567,7 @@ static int run_selftest() {
                 else {
                     // Robust arithmetic parser: parens, unary minus, ^, %
                     double result;
-                    if (expr::evaluate(a, result)) {
+                    if (expr::evaluate(a, result, &g_script_vars)) {
                         cout << "= " << result << "\n";
                     } else {
                         cout << "\033[31merror:\033[0m invalid expression.\n";
@@ -8981,7 +9293,12 @@ static int run_selftest() {
                 cout << "  $" << trimm(k) << " = " << trimm(v) << "\n";
             }
         }
-        else if (cmd == "save")   { persist_save(file_system, aliases, SYSTEM_USERS); cout << "  " << clr::success << "Session saved to " << persist_path() << clr::reset << "\n"; }
+        else if (cmd == "save")   {
+            if (!persist_enabled) cout << "  " << clr::error << "Persistence is OFF — nothing saved. Re-enable with: persist on" << clr::reset << "\n";
+            else if (persist_save(file_system, aliases, SYSTEM_USERS))
+                cout << "  " << clr::success << "Session saved to " << persist_path() << clr::reset << "\n";
+            else cout << "  " << clr::error << "Session save FAILED (could not write " << persist_path() << ").\n" << clr::reset;
+        }
         else if (cmd == "load")   {
             if (persist_load(file_system, aliases, SYSTEM_USERS))
                 cout << "  " << clr::success << "Session loaded (" << file_system.size() << " nodes)" << clr::reset << "\n";
@@ -9011,7 +9328,8 @@ static int run_selftest() {
                 if (sub == "set" && valid) {
                     apply_theme(nm);
                     persist_save(file_system, aliases, SYSTEM_USERS);
-                    cout << "  " << clr::success << "Theme '" << nm << "' active (saved)." << clr::reset << "\n";
+                    cout << "  " << clr::success << "Theme '" << nm << "' active"
+                         << (persist_enabled ? " (saved)." : " — persistence OFF, not saved.") << clr::reset << "\n";
                 } else if (sub == "preview" && valid) {
                     // Render a small sample without switching or saving.
                     cout << "\n  " << clr::bold + spec->hdr << nm << " preview" << clr::reset << "\n\n";
@@ -9031,7 +9349,8 @@ static int run_selftest() {
                     nm = THEME_DB[dist(rng)].name;
                     apply_theme(nm);
                     persist_save(file_system, aliases, SYSTEM_USERS);
-                    cout << "  " << clr::success << "Random theme: '" << nm << "' (saved)." << clr::reset << "\n";
+                    cout << "  " << clr::success << "Random theme: '" << nm << "'"
+                         << (persist_enabled ? " (saved)." : " — persistence OFF, not saved.") << clr::reset << "\n";
                 } else {
                     cout << "Usage: theme list | theme set <name> | theme preview <name> | theme random\n"
                          << "       names: nonameos|matrix|dracula|ocean|sunset|mono|gruvbox|rose|tokyonight|everforest|greenit|bluney|yellen\n";
@@ -9061,6 +9380,23 @@ static int run_selftest() {
         }
         else if (cmd == "news") { cmd_news(); }
         else if (cmd == "motd") { cmd_motd(); }
+        else if (cmd == "keys") { cmd_keys(); }
+        else if (cmd == "settings") {
+            cout << "\n  " << clr::bold << clr::header << "Settings" << clr::reset << "  " << clr::muted << "(persisted in " << persist_path() << ")" << clr::reset << "\n";
+            cout << "  " << clr::dgray << vsep(48) << clr::reset << "\n";
+            auto row = [](const string& k, const string& v) {
+                string kk = k; kk.push_back(':'); kk.resize(14, ' ');
+                cout << "  " << clr::muted << kk << clr::reset << " " << clr::white << v << clr::reset << "\n";
+            };
+            row("theme", g_theme_name + "  (change: theme set <name>)");
+            string pf = g_prompt_fmt;
+            for (char& c : pf) { if (c == '\n') c = '!'; else if (c == '\r') c = '?'; else if (c == '\t') c = ' '; }
+            row("prompt", "\"" + pf + "\"  (change: prompt set / prompt reset)");
+            row("unicode", string(g_unicode ? "ON" : "OFF (ASCII)") + "  (change: unicode on|off|auto)");
+            row("persist", string(persist_enabled ? "ON" : "OFF") + "  (change: persist on|off)");
+            row("file", persist_path() + "  (save / load)");
+            cout << "  " << clr::dgray << vsep(48) << clr::reset << "\n\n";
+        }
         else if (cmd == "crunch") {
             // crunch <file> <column> sum|avg|min|max|count
             istringstream cs(args);
@@ -9253,7 +9589,7 @@ static int run_selftest() {
               stages.push_back(cur); }
             string carry;
             bool ok = true;
-            for (size_t st = 0; st < stages.size() && ok; st++) {
+            for (size_t st = 0; st < stages.size() && ok && !g_quit; st++) {
                 g_stdin_buf = carry;
                 g_stdin_live = (st > 0);
                 string got;
@@ -9261,6 +9597,7 @@ static int run_selftest() {
                 carry = got;
             }
             g_stdin_live = false; g_stdin_buf.clear();
+            if (g_quit) break;   // `exit`/`shutdown`: nothing later in the line runs (POSIX)
             if (!ok) all_ok = false;
             if (!ok && cond_next) { i += 3; while (i < parts.size() && parts[i] == "&&" && i + 1 < parts.size()) i += 2; continue; }   // && short-circuit: skip marker AND target, and any later && legs in the chain
             i += cond_next ? 2 : 1;
@@ -9317,9 +9654,79 @@ static int run_selftest() {
 
         string ri = readline_global(cmd_history);
         if (ri.empty()) continue;
+
+        // v4.5: `!!` / `!N` — rerun the previous command, or history entry #N
+        if (ri == "!!") {
+            if (cmd_history.empty()) {
+                cout << "\033[31merror:\033[0m no previous command.\n";
+                continue;
+            }
+            ri = cmd_history.back();
+        } else if (ri.size() > 1 && ri[0] == '!' && ri[1] >= '0' && ri[1] <= '9' &&
+                   ri.find_first_not_of("0123456789", 1) == string::npos) {
+            long n = atol(ri.c_str() + 1);
+            if (n >= 1 && n <= (long)cmd_history.size()) ri = cmd_history[(size_t)n - 1];
+            else {
+                cout << "\033[31merror:\033[0m no such history entry: " << ri << "\n";
+                continue;
+            }
+        }
+
+        // v4.5: heredoc `<<DELIM` — read body lines until the delimiter,
+        // inject them as the command's stdin, strip the marker. Runs before
+        // $-substitution so the delimiter stays literal (the body is literal
+        // too). Only one heredoc per line is supported.
+        string hist_line = ri;   // what history records (full line, heredoc included)
+        {
+            bool dq = false; size_t hh = string::npos;
+            for (size_t q = 0; q + 1 < ri.size(); q++) {
+                if (ri[q] == '"') { dq = !dq; continue; }
+                if (!dq && ri[q] == '<' && ri[q+1] == '<') { hh = q; break; }
+            }
+            if (hh != string::npos) {
+                size_t tpos = hh + 2;
+                while (tpos < ri.size() && (ri[tpos] == ' ' || ri[tpos] == '\t')) tpos++;
+                size_t tend = tpos;
+                while (tend < ri.size() && ri[tend] != ' ' && ri[tend] != '\t') tend++;
+                string delim = ri.substr(tpos, tend - tpos);
+                if (delim.size() >= 2 && ((delim.front() == '"' && delim.back() == '"') ||
+                                          (delim.front() == '\'' && delim.back() == '\'')))
+                    delim = delim.substr(1, delim.size() - 2);
+                if (delim.empty()) {
+                    cout << "\033[31merror:\033[0m missing heredoc delimiter after `<<`\n";
+                    continue;
+                }
+                string body;
+                int hd_status = 0;   // 0 = delimiter seen, 1 = EOF, 2 = Ctrl+C
+                while (true) {
+                    string hl = readline_global(cmd_history);
+                    if (g_line_aborted) { hd_status = 2; break; }
+                    string cmp = hl;
+                    while (!cmp.empty() && (cmp.back() == ' ' || cmp.back() == '\t' || cmp.back() == '\r')) cmp.pop_back();
+                    if (cmp == delim) { hd_status = 0; break; }
+                    if (g_stdin_eof) { hd_status = 1; break; }
+                    body += hl;
+                    body += "\n";
+                }
+                if (hd_status != 0) {
+                    cout << "\033[31merror:\033[0m heredoc: "
+                         << (hd_status == 1 ? "unexpected EOF" : "aborted")
+                         << " (expected delimiter `" << delim << "`)\n";
+                    continue;
+                }
+                g_heredoc_body = body;
+                g_heredoc_live = true;
+                ri = ri.substr(0, hh) + ri.substr(tend);   // drop just the marker
+            }
+        }
+
         if (ri.find('$') != string::npos) ri = script_subst(ri, {});
-        cmd_history.push_back(ri);
-        run_one(ri);
+        if (ri.empty() && g_heredoc_live) {   // marker-only line: drop the pending body
+            g_heredoc_live = false;
+            g_heredoc_body.clear();
+        }
+        cmd_history.push_back(hist_line);
+        if (!ri.empty()) run_one(ri);
     }
 
     // v3.0: persist session state on any exit path (exit, shutdown, Ctrl+C, EOF)
